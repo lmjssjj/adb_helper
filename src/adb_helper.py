@@ -1,5 +1,7 @@
 """ADB Helper - 简易 ADB / Fastboot 图形工具"""
 
+import hashlib
+import io
 import os
 import queue
 import re
@@ -10,6 +12,8 @@ import sys
 import threading
 import time
 import tkinter as tk
+import zipfile
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -30,6 +34,8 @@ INFO_KEYS = [
     ("Android 版本", "ro.build.version.release"),
     ("SDK 版本", "ro.build.version.sdk"),
     ("版本号", "ro.build.display.id"),
+    ("fingerprint", "ro.build.fingerprint"),
+    ("MADA", "ro.com.google.clientidbase"),
     ("CPU ABI", "ro.product.cpu.abi"),
     ("安全补丁", "ro.build.version.security_patch"),
 ]
@@ -162,6 +168,451 @@ def parse_ls_output(text):
     return entries
 
 
+# ---------- 应用详情与 APK 签名解析 ----------
+_NAME_OIDS = {
+    "2.5.4.3": "CN",
+    "2.5.4.6": "C",
+    "2.5.4.7": "L",
+    "2.5.4.8": "ST",
+    "2.5.4.10": "O",
+    "2.5.4.11": "OU",
+    "2.5.4.5": "serialNumber",
+    "1.2.840.113549.1.9.1": "E",
+    "0.9.2342.19200300.100.1.25": "DC",
+}
+
+# (签名块 ID, 方案名)，顺序从高版本到低版本
+APK_SIG_SCHEMES = [
+    (0x1B93AD61, "v3.1"),
+    (0xF05368C0, "v3"),
+    (0x7109871A, "v2"),
+]
+
+# 读取 APK 尾部用于解析签名块的字节数，不够时回退读取整个 APK
+APK_TAIL_BYTES = 16 * 1024 * 1024
+APK_MAX_FULL_BYTES = 512 * 1024 * 1024
+
+
+def _der_tlv(data, pos):
+    """解析 DER TLV，返回 (tag, 起点, 内容起点, 内容终点)"""
+    start = pos
+    tag = data[pos]
+    pos += 1
+    first = data[pos]
+    pos += 1
+    if first & 0x80:
+        n = first & 0x7F
+        if n == 0 or n > 4:
+            raise ValueError("bad DER length")
+        length = int.from_bytes(data[pos:pos + n], "big")
+        pos += n
+    else:
+        length = first
+    end = pos + length
+    if end > len(data):
+        raise ValueError("truncated DER")
+    return tag, start, pos, end
+
+
+def _der_children(data, start, end):
+    children = []
+    pos = start
+    while pos < end:
+        child = _der_tlv(data, pos)
+        children.append(child)
+        pos = child[3]
+    return children
+
+
+def _der_oid(data, start, end):
+    values = []
+    val = 0
+    for byte in data[start:end]:
+        val = (val << 7) | (byte & 0x7F)
+        if not byte & 0x80:
+            values.append(val)
+            val = 0
+    if not values:
+        return ""
+    first = values[0]
+    if first < 40:
+        head = [0, first]
+    elif first < 80:
+        head = [1, first - 40]
+    else:
+        head = [2, first - 80]
+    return ".".join(str(v) for v in head + values[1:])
+
+
+def _der_name(data, start, end):
+    parts = []
+    for _, _, rdn_start, rdn_end in _der_children(data, start, end):
+        for _, _, attr_start, attr_end in _der_children(data, rdn_start, rdn_end):
+            items = _der_children(data, attr_start, attr_end)
+            if len(items) < 2:
+                continue
+            oid = _der_oid(data, items[0][2], items[0][3])
+            raw = data[items[1][2]:items[1][3]]
+            if items[1][0] == 0x1E:  # BMPString
+                text = raw.decode("utf-16-be", "replace")
+            else:
+                text = raw.decode("utf-8", "replace")
+            parts.append(f"{_NAME_OIDS.get(oid, oid)}={text}")
+    return ", ".join(parts)
+
+
+def _der_time(data, tlv):
+    raw = data[tlv[2]:tlv[3]].decode("ascii", "replace").rstrip("Z")
+    try:
+        if tlv[0] == 0x17:  # UTCTime
+            yy = int(raw[0:2])
+            year = 2000 + yy if yy < 50 else 1900 + yy
+            rest = raw[2:]
+        else:  # GeneralizedTime
+            year = int(raw[0:4])
+            rest = raw[4:]
+        second = int(rest[8:10]) if len(rest) >= 10 else 0
+        dt = datetime(
+            year, int(rest[0:2]), int(rest[2:4]),
+            int(rest[4:6]), int(rest[6:8]), second,
+        )
+        return dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+    except ValueError:
+        return raw
+
+
+def _describe_public_key(data, oid, alg, bit):
+    if oid == "1.2.840.113549.1.1.1":  # RSA
+        if bit is not None:
+            try:
+                key = data[bit[2] + 1:bit[3]]
+                _, _, ks, ke = _der_tlv(key, 0)
+                modulus = _der_children(key, ks, ke)[0]
+                n = int.from_bytes(key[modulus[2]:modulus[3]], "big")
+                return f"RSA {n.bit_length()} bit"
+            except (ValueError, IndexError):
+                pass
+        return "RSA"
+    if oid == "1.2.840.10045.2.1":  # EC
+        if len(alg) > 1 and alg[1][0] == 0x06:
+            curve = _der_oid(data, alg[1][2], alg[1][3])
+            name = {
+                "1.2.840.10045.3.1.7": "P-256",
+                "1.3.132.0.34": "P-384",
+                "1.3.132.0.35": "P-521",
+            }.get(curve)
+            if name:
+                return f"EC {name}"
+        return "EC"
+    if oid == "1.3.101.112":
+        return "Ed25519"
+    return oid or "未知"
+
+
+def parse_certificate(der):
+    """解析 X.509 证书，返回展示用信息"""
+    cert = {
+        "md5": hashlib.md5(der).hexdigest(),
+        "sha1": hashlib.sha1(der).hexdigest(),
+        "sha256": hashlib.sha256(der).hexdigest(),
+    }
+    _, _, cert_start, cert_end = _der_tlv(der, 0)
+    tbs = _der_children(der, cert_start, cert_end)[0]
+    fields = _der_children(der, tbs[2], tbs[3])
+    idx = 1 if fields and fields[0][0] == 0xA0 else 0
+    serial, issuer, validity, subject, spki = (
+        fields[idx], fields[idx + 2], fields[idx + 3], fields[idx + 4], fields[idx + 5]
+    )
+    serial_hex = der[serial[2]:serial[3]].hex().lstrip("0") or "0"
+    cert["serial"] = "0x" + serial_hex
+    cert["issuer"] = _der_name(der, issuer[2], issuer[3])
+    cert["subject"] = _der_name(der, subject[2], subject[3])
+    times = _der_children(der, validity[2], validity[3])
+    cert["not_before"] = _der_time(der, times[0]) if len(times) > 0 else ""
+    cert["not_after"] = _der_time(der, times[1]) if len(times) > 1 else ""
+    spki_children = _der_children(der, spki[2], spki[3])
+    alg = _der_children(der, spki_children[0][2], spki_children[0][3])
+    oid = _der_oid(der, alg[0][2], alg[0][3]) if alg else ""
+    bit = spki_children[1] if len(spki_children) > 1 else None
+    cert["public_key"] = _describe_public_key(der, oid, alg, bit)
+    return cert
+
+
+def _format_fingerprint(hex_str):
+    return ":".join(hex_str[i:i + 2] for i in range(0, len(hex_str), 2)).upper()
+
+
+def _lp_slice(data, pos, end):
+    """读取 4 字节小端长度前缀的数据，返回 (数据起点, 数据终点, 下一位置)"""
+    if pos + 4 > end:
+        raise ValueError("长度前缀损坏")
+    length = int.from_bytes(data[pos:pos + 4], "little")
+    start = pos + 4
+    stop = start + length
+    if stop > end:
+        raise ValueError("长度前缀超出范围")
+    return start, stop, stop
+
+
+def _certs_from_sig_block(value):
+    """从 v2/v3 签名块中提取证书 DER 列表"""
+    signers_start, signers_end, _ = _lp_slice(value, 0, len(value))
+    certs = []
+    pos = signers_start
+    while pos < signers_end:
+        signer_start, signer_end, pos = _lp_slice(value, pos, signers_end)
+        signed_start, signed_end, _ = _lp_slice(value, signer_start, signer_end)
+        _, _, after_digests = _lp_slice(value, signed_start, signed_end)
+        certs_start, certs_end, _ = _lp_slice(value, after_digests, signed_end)
+        cpos = certs_start
+        while cpos < certs_end:
+            cert_start, cert_end, cpos = _lp_slice(value, cpos, certs_end)
+            certs.append(bytes(value[cert_start:cert_end]))
+    return certs
+
+
+def parse_apk_signing_block(buf, base_offset=0):
+    """解析 APK Signing Block，返回 (签名方案列表, 证书 DER 列表)"""
+    eocd = buf.rfind(b"PK\x05\x06")
+    if eocd < 0 or eocd + 22 > len(buf):
+        raise ValueError("找不到 ZIP 结尾")
+    cd_offset = int.from_bytes(buf[eocd + 16:eocd + 20], "little")
+    local_cd = cd_offset - base_offset
+    if local_cd < 24 or local_cd > len(buf):
+        raise ValueError("APK Signing Block 不在读取范围内")
+    if buf[local_cd - 16:local_cd] != b"APK Sig Block 42":
+        raise ValueError("没有 APK Signing Block")
+    size = int.from_bytes(buf[local_cd - 24:local_cd - 16], "little")
+    block_start = local_cd - size - 8
+    if block_start < 0 or int.from_bytes(buf[block_start:block_start + 8], "little") != size:
+        raise ValueError("APK Signing Block 大小无效")
+    blocks = {}
+    pos = block_start + 8
+    pairs_end = local_cd - 24
+    while pos + 12 <= pairs_end:
+        pair_len = int.from_bytes(buf[pos:pos + 8], "little")
+        if pair_len < 4 or pos + 8 + pair_len > pairs_end:
+            raise ValueError("APK Signing Block 数据损坏")
+        block_id = int.from_bytes(buf[pos + 8:pos + 12], "little")
+        blocks[block_id] = buf[pos + 12:pos + 8 + pair_len]
+        pos += 8 + pair_len
+    schemes = [name for block_id, name in APK_SIG_SCHEMES if block_id in blocks]
+    certs = []
+    for block_id, _name in APK_SIG_SCHEMES:
+        if block_id in blocks:
+            try:
+                certs = _certs_from_sig_block(blocks[block_id])
+            except (ValueError, IndexError):
+                certs = []
+            if certs:
+                break
+    return schemes, certs
+
+
+def _pkcs7_certs(data):
+    """从 PKCS#7 SignedData 中提取证书 DER 列表"""
+    _, _, start, end = _der_tlv(data, 0)
+    top = _der_children(data, start, end)
+    if len(top) < 2:
+        return []
+    inner = _der_children(data, top[1][2], top[1][3])
+    if not inner:
+        return []
+    signed_data = inner[0]
+    certs = []
+    for tag, _, cstart, cend in _der_children(data, signed_data[2], signed_data[3]):
+        if tag == 0xA0:  # certificates [0] IMPLICIT
+            for ctag, c_start, _, c_end in _der_children(data, cstart, cend):
+                if ctag == 0x30:
+                    certs.append(bytes(data[c_start:c_end]))
+    return certs
+
+
+def _v1_certs(apk_bytes):
+    certs = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(apk_bytes)) as zf:
+            for name in zf.namelist():
+                upper = name.upper()
+                if upper.startswith("META-INF/") and upper.endswith((".RSA", ".DSA", ".EC")):
+                    try:
+                        certs.extend(_pkcs7_certs(zf.read(name)))
+                    except (ValueError, IndexError, zipfile.BadZipFile):
+                        pass
+    except zipfile.BadZipFile:
+        pass
+    return certs
+
+
+def _read_remote_bytes(adb, serial, args, timeout=120):
+    """用 adb exec-out 读取二进制输出"""
+    try:
+        proc = subprocess.run(
+            [adb, "-s", serial, "exec-out", *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=CREATE_NO_WINDOW,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("读取设备文件超时")
+    if proc.returncode != 0:
+        msg = proc.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(msg or f"退出码 {proc.returncode}")
+    return proc.stdout
+
+
+def fetch_apk_signatures(adb, serial, pkg):
+    """读取设备上 APK 的签名方案与证书，返回 (方案列表, 证书 DER 列表)"""
+    rc, out = run_capture([adb, "-s", serial, "shell", "pm", "path", pkg], timeout=15)
+    if rc != 0:
+        msg = out.strip().splitlines()[-1] if out.strip() else f"退出码 {rc}"
+        raise RuntimeError(msg)
+    paths = [
+        line.split("package:", 1)[1].strip()
+        for line in out.splitlines()
+        if line.startswith("package:")
+    ]
+    if not paths:
+        raise RuntimeError("未找到 APK 路径")
+    apk_path = next((p for p in paths if p.endswith("/base.apk")), paths[0])
+
+    size = None
+    rc, out = run_capture(
+        [adb, "-s", serial, "shell", "stat", "-c", "%s", apk_path], timeout=15
+    )
+    if rc == 0 and out.strip().isdigit():
+        size = int(out.strip())
+
+    # 先只读 APK 末尾，v2/v3 签名块就在 ZIP 末尾
+    if size:
+        tail_len = min(size, APK_TAIL_BYTES)
+        tail = _read_remote_bytes(adb, serial, ["tail", "-c", str(tail_len), apk_path])
+        if len(tail) == tail_len:
+            try:
+                schemes, certs = parse_apk_signing_block(tail, size - tail_len)
+                if certs:
+                    return schemes, certs
+            except ValueError:
+                pass
+
+    # 回退：读取完整 APK（v1 签名或异常情况）
+    if size and size > APK_MAX_FULL_BYTES:
+        raise RuntimeError("APK 过大，无法解析签名")
+    data = _read_remote_bytes(adb, serial, ["cat", apk_path])
+    try:
+        schemes, certs = parse_apk_signing_block(data, 0)
+    except ValueError:
+        schemes, certs = [], []
+    v1_certs = _v1_certs(data)
+    if v1_certs:
+        schemes.append("v1")
+        if not certs:
+            certs = v1_certs
+    if not schemes and not certs:
+        raise RuntimeError("未找到签名信息")
+    return schemes, certs
+
+
+def parse_package_info(pkg, text):
+    """从 dumpsys package 输出中提取该应用的主要字段"""
+    m = re.search(r"^[ \t]*Package \[" + re.escape(pkg) + r"\]", text, re.M)
+    if not m:
+        return None
+    rest = text[m.start():]
+    stop = re.search(r"^\S", rest[1:], re.M)
+    section = rest[:stop.start() + 1] if stop else rest
+
+    def find(pattern):
+        mm = re.search(pattern, section, re.M)
+        return mm.group(1).strip() if mm else ""
+
+    info = {}
+    mm = re.search(r"^\s*versionCode=(\S+)\s+minSdk=(\S+)\s+targetSdk=(\S+)", section, re.M)
+    if mm:
+        info["version_code"], info["min_sdk"], info["target_sdk"] = mm.groups()
+    else:
+        info["version_code"] = find(r"^\s*versionCode=(\S+)")
+    info["version_name"] = find(r"^\s*versionName=(.*)$")
+    info["code_path"] = find(r"^\s*codePath=(.*)$")
+    info["data_dir"] = find(r"^\s*dataDir=(.*)$")
+    info["abi"] = find(r"^\s*primaryCpuAbi=(.*)$")
+    info["first_install"] = find(r"^\s*firstInstallTime=(.*)$")
+    info["last_update"] = find(r"^\s*lastUpdateTime=(.*)$")
+    info["installer"] = find(r"^\s*installerPackageName=(.*)$")
+    info["initiating"] = find(r"^\s*initiatingPackageName=(.*)$")
+    info["signing_version"] = find(r"^\s*apkSigningVersion=(\d+)")
+    mm = re.search(r"^\s*flags=\[(.*?)\]", section, re.M)
+    info["flags"] = mm.group(1).split() if mm else []
+    return info
+
+
+def format_app_detail(pkg, info, dump_error, schemes, certs, sig_error):
+    lines = [f"包名: {pkg}"]
+    if info is None:
+        lines.append("")
+        lines.append(dump_error or "未找到该应用的包信息")
+    else:
+        if info.get("version_name") or info.get("version_code"):
+            version = info.get("version_name") or "-"
+            if info.get("version_code"):
+                version += f" (versionCode {info['version_code']})"
+            lines.append(f"版本: {version}")
+        if info.get("min_sdk") or info.get("target_sdk"):
+            lines.append(
+                f"minSdk: {info.get('min_sdk') or '-'}    "
+                f"targetSdk: {info.get('target_sdk') or '-'}"
+            )
+        flags = info.get("flags", [])
+        lines.append(f"类型: {'系统应用' if 'SYSTEM' in flags else '第三方应用'}")
+        if "DEBUGGABLE" in flags:
+            lines.append("可调试: 是 (DEBUGGABLE)")
+        if info.get("code_path"):
+            lines.append(f"APK 路径: {info['code_path']}")
+        if info.get("data_dir"):
+            lines.append(f"数据目录: {info['data_dir']}")
+        if info.get("abi"):
+            lines.append(f"CPU ABI: {info['abi']}")
+        if info.get("first_install"):
+            lines.append(f"安装时间: {info['first_install']}")
+        if info.get("last_update"):
+            lines.append(f"更新时间: {info['last_update']}")
+        installer = info.get("installer", "")
+        if installer in ("", "null"):
+            installer = info.get("initiating", "")
+        lines.append(f"安装来源: {'未知' if installer in ('', 'null') else installer}")
+        if info.get("signing_version"):
+            lines.append(f"APK 签名版本: v{info['signing_version']}")
+
+    lines.append("")
+    if sig_error and not certs:
+        lines.append(f"签名信息: 读取失败 ({sig_error})")
+    else:
+        lines.append(f"签名方案: {', '.join(schemes) if schemes else '未知'}")
+        if not certs:
+            lines.append("签名证书: 未找到")
+        else:
+            lines.append(f"签名证书 ({len(certs)} 个):")
+            for index, der in enumerate(certs, 1):
+                try:
+                    cert = parse_certificate(der)
+                except (ValueError, IndexError) as e:
+                    lines.append(f"  证书 #{index}: 解析失败 ({e})")
+                    continue
+                lines.append(f"  证书 #{index}:")
+                lines.append(f"    主题: {cert.get('subject') or '-'}")
+                lines.append(f"    颁发者: {cert.get('issuer') or '-'}")
+                lines.append(f"    序列号: {cert.get('serial') or '-'}")
+                lines.append(
+                    f"    有效期: {cert.get('not_before') or '-'} ~ {cert.get('not_after') or '-'}"
+                )
+                lines.append(f"    公钥: {cert.get('public_key') or '-'}")
+                lines.append(f"    MD5: {_format_fingerprint(cert['md5'])}")
+                lines.append(f"    SHA1: {_format_fingerprint(cert['sha1'])}")
+                lines.append(f"    SHA256: {_format_fingerprint(cert['sha256'])}")
+    return "\n".join(lines)
+
+
 class AdbHelper(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -184,6 +635,8 @@ class AdbHelper(tk.Tk):
         self._mirror_proc = None
         self._mirror_title = ""
         self._file_win = None
+        self._prop_win = None
+        self._app_win = None
         self.icon_path = find_resource("ico.ico")
         if self.icon_path:
             try:
@@ -244,6 +697,23 @@ class AdbHelper(tk.Tk):
             btn.configure(state="disabled")
             self.adb_buttons.append(btn)
 
+        # 左侧：属性（固定在底部）
+        prop_frame = ttk.LabelFrame(left, text="属性", padding=8)
+        prop_frame.pack(side="bottom", fill="x", pady=(8, 0))
+        prop_frame.columnconfigure(0, weight=1)
+        prop_frame.columnconfigure(1, weight=1)
+        prop_btn = ttk.Button(
+            prop_frame, text="查看属性", command=self._on_props, padding=(8, 6)
+        )
+        prop_btn.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        app_btn = ttk.Button(
+            prop_frame, text="应用", command=self._on_apps, padding=(8, 6)
+        )
+        app_btn.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        for btn in (prop_btn, app_btn):
+            btn.configure(state="disabled")
+            self.adb_buttons.append(btn)
+
         # 左侧：设备信息
         info_frame = ttk.LabelFrame(left, text="设备信息", padding=8)
         info_frame.pack(fill="both", expand=True, pady=(8, 0))
@@ -256,7 +726,7 @@ class AdbHelper(tk.Tk):
             height=1,
             wrap="word",
             state="disabled",
-            font=("Microsoft YaHei UI", 10),
+            font=("Microsoft YaHei UI", 9),
             padx=8,
             pady=8,
             relief="flat",
@@ -287,10 +757,14 @@ class AdbHelper(tk.Tk):
                 "reboot bootloader",
                 lambda: self._adb_action(("reboot", "bootloader"), refresh_after=3000),
             ),
-            ("disable-verity", lambda: self._adb_action(("disable-verity",))),
+            ("disable verity", lambda: self._adb_action(("disable-verity",))),
             ("push", self._on_push),
             ("install", self._on_install),
-            ("install-multiple", self._on_install_multiple),
+            ("install multiple", self._on_install_multiple),
+            ("进入深度睡眠模式", self._on_deep_sleep),
+            ("设置屏幕常亮", self._on_keep_screen_on),
+            ("模拟断开充电电源", self._on_battery_unplug),
+            ("恢复真实电池", self._on_battery_reset),
         ]
         cols = 4
         for i in range(cols):
@@ -308,9 +782,10 @@ class AdbHelper(tk.Tk):
             self.adb_buttons.append(btn)
 
         # 自定义命令输入框 + 执行 / 停止按钮
+        cmd_row = (len(adb_specs) + cols - 1) // cols
         self.custom_entry = ttk.Entry(adb_frame, textvariable=self.custom_var)
         self.custom_entry.grid(
-            row=2, column=0, columnspan=2, sticky="ew", padx=3, pady=(8, 3)
+            row=cmd_row, column=0, columnspan=2, sticky="ew", padx=3, pady=(8, 3)
         )
         self.custom_entry.bind("<Return>", self._on_custom_command)
         self.custom_entry.bind("<FocusIn>", self._on_entry_focus_in)
@@ -320,13 +795,13 @@ class AdbHelper(tk.Tk):
         run_btn = ttk.Button(
             adb_frame, text="执行", command=self._on_custom_command, padding=(8, 6)
         )
-        run_btn.grid(row=2, column=2, sticky="ew", padx=3, pady=(8, 3))
+        run_btn.grid(row=cmd_row, column=2, sticky="ew", padx=3, pady=(8, 3))
         self.adb_buttons.append(run_btn)
 
         stop_btn = ttk.Button(
             adb_frame, text="停止", command=self._on_stop_custom, padding=(8, 6)
         )
-        stop_btn.grid(row=2, column=3, sticky="ew", padx=3, pady=(8, 3))
+        stop_btn.grid(row=cmd_row, column=3, sticky="ew", padx=3, pady=(8, 3))
 
         fb_specs = [
             ("flashing unlock", self._on_fastboot_unlock),
@@ -751,6 +1226,43 @@ class AdbHelper(tk.Tk):
         self.log("提示: 请在设备屏幕上确认解锁操作")
         self._fastboot_action(("flashing", "unlock"), refresh_after=3000)
 
+    def _on_deep_sleep(self):
+        if not self._require_adb():
+            return
+        # 先模拟断开充电，再熄屏并强制进入深度 Doze
+        self._adb_action(
+            (
+                "shell",
+                "dumpsys battery unplug; input keyevent KEYCODE_SLEEP; "
+                "cmd deviceidle force-idle deep",
+            )
+        )
+        self.log("提示: 已模拟断开充电并请求熄屏进入深度睡眠，按设备电源键唤醒")
+
+    def _on_keep_screen_on(self):
+        if not self._require_adb():
+            return
+        # 插电时保持唤醒，电池供电时屏幕超时设为最大值
+        self._adb_action(
+            (
+                "shell",
+                "svc power stayon true; settings put system screen_off_timeout 2147483647",
+            )
+        )
+        self.log("提示: 已设置屏幕常亮（插电保持唤醒，电池供电时超时设为最大）")
+
+    def _on_battery_unplug(self):
+        if not self._require_adb():
+            return
+        self._adb_action(("shell", "dumpsys battery unplug"))
+        self.log("提示: 已模拟断开充电电源，可点击“恢复真实电池”还原")
+
+    def _on_battery_reset(self):
+        if not self._require_adb():
+            return
+        self._adb_action(("shell", "dumpsys battery reset"))
+        self.log("提示: 已恢复真实电池状态")
+
     # ---------- 投屏 / 文件管理 ----------
     def _on_mirror(self):
         if not self._require_adb():
@@ -875,6 +1387,34 @@ class AdbHelper(tk.Tk):
             return
         serial = self._selected_adb()
         self._file_win = FileManagerWindow(self, adb, serial)
+
+    def _on_props(self):
+        if not self._require_adb():
+            return
+        if self._prop_win is not None and self._prop_win.winfo_exists():
+            self._prop_win.lift()
+            self._prop_win.focus_force()
+            return
+        adb = find_tool("adb")
+        if not adb:
+            messagebox.showerror("错误", "未找到 adb，请安装 platform-tools 并加入 PATH")
+            return
+        serial = self._selected_adb()
+        self._prop_win = PropWindow(self, adb, serial)
+
+    def _on_apps(self):
+        if not self._require_adb():
+            return
+        if self._app_win is not None and self._app_win.winfo_exists():
+            self._app_win.lift()
+            self._app_win.focus_force()
+            return
+        adb = find_tool("adb")
+        if not adb:
+            messagebox.showerror("错误", "未找到 adb，请安装 platform-tools 并加入 PATH")
+            return
+        serial = self._selected_adb()
+        self._app_win = AppListWindow(self, adb, serial)
 
 
 class FileManagerWindow(tk.Toplevel):
@@ -1125,6 +1665,342 @@ class FileManagerWindow(tk.Toplevel):
         self.running = False
         if self.app._file_win is self:
             self.app._file_win = None
+        self.destroy()
+
+
+class PropWindow(tk.Toplevel):
+    """系统属性窗口：显示 getprop 全部属性，支持按 key 模糊搜索"""
+
+    def __init__(self, app, adb, serial):
+        super().__init__(app)
+        self.app = app
+        self.adb = adb
+        self.serial = serial
+        self.running = True
+        self.props = []
+        self.queue = queue.Queue()
+
+        self.title(f"系统属性 - {serial}")
+        if self.app.icon_path:
+            try:
+                self.iconbitmap(self.app.icon_path)
+            except tk.TclError:
+                pass
+        self.geometry("900x600")
+        self.minsize(680, 420)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+        top = ttk.Frame(self, padding=8)
+        top.pack(fill="x")
+        top.columnconfigure(1, weight=1)
+        ttk.Label(top, text="搜索 key:").grid(row=0, column=0, padx=(0, 6))
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", self._on_search)
+        self.search_entry = ttk.Entry(top, textvariable=self.search_var)
+        self.search_entry.grid(row=0, column=1, sticky="ew")
+        self.count_var = tk.StringVar(value="加载中...")
+        ttk.Label(top, textvariable=self.count_var).grid(row=0, column=2, padx=(8, 0))
+
+        list_frame = ttk.Frame(self, padding=(8, 0, 8, 8))
+        list_frame.pack(fill="both", expand=True)
+        list_frame.rowconfigure(0, weight=1)
+        list_frame.columnconfigure(0, weight=1)
+
+        self.tree = ttk.Treeview(
+            list_frame,
+            columns=("value",),
+            show="tree headings",
+            selectmode="browse",
+        )
+        self.tree.heading("#0", text="属性 key")
+        self.tree.heading("value", text="属性值")
+        self.tree.column("#0", width=380, stretch=True)
+        self.tree.column("value", width=420, stretch=True)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.tree.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=scroll.set)
+
+        self.after(50, self._poll)
+        self._load()
+
+    def _load(self):
+        self.count_var.set("加载中...")
+        threading.Thread(target=self._load_worker, daemon=True).start()
+
+    def _load_worker(self):
+        rc, out = run_capture([self.adb, "-s", self.serial, "shell", "getprop"])
+        if rc != 0:
+            msg = out.strip().splitlines()[-1] if out.strip() else f"退出码 {rc}"
+            self.queue.put(("error", "读取属性失败: " + msg))
+            return
+        props = sorted(parse_getprop(out).items(), key=lambda kv: kv[0].lower())
+        self.queue.put(("props", props))
+
+    def _poll(self):
+        if not self.running:
+            return
+        try:
+            while True:
+                kind, payload = self.queue.get_nowait()
+                if kind == "props":
+                    self.props = payload
+                    self._apply_filter()
+                elif kind == "error":
+                    self.count_var.set(payload)
+        except queue.Empty:
+            pass
+        self.after(50, self._poll)
+
+    def _on_search(self, *args):
+        if self.props:
+            self._apply_filter()
+
+    def _apply_filter(self):
+        keyword = self.search_var.get().strip().lower()
+        self.tree.delete(*self.tree.get_children())
+        shown = 0
+        for index, (key, value) in enumerate(self.props):
+            if keyword and keyword not in key.lower():
+                continue
+            self.tree.insert("", "end", iid=str(index), text=key, values=(value,))
+            shown += 1
+        if keyword:
+            self.count_var.set(f"匹配 {shown} / {len(self.props)} 项")
+        else:
+            self.count_var.set(f"共 {len(self.props)} 项")
+
+    def _close(self):
+        self.running = False
+        if self.app._prop_win is self:
+            self.app._prop_win = None
+        self.destroy()
+
+
+class AppListWindow(tk.Toplevel):
+    """应用列表窗口：列出设备上的应用包名，支持模糊搜索，点击查看详情"""
+
+    def __init__(self, app, adb, serial):
+        super().__init__(app)
+        self.app = app
+        self.adb = adb
+        self.serial = serial
+        self.running = True
+        self.packages = []
+        self.queue = queue.Queue()
+        self._detail_win = None
+
+        self.title(f"应用列表 - {serial}")
+        if self.app.icon_path:
+            try:
+                self.iconbitmap(self.app.icon_path)
+            except tk.TclError:
+                pass
+        self.geometry("720x600")
+        self.minsize(560, 400)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+        top = ttk.Frame(self, padding=8)
+        top.pack(fill="x")
+        top.columnconfigure(1, weight=1)
+        ttk.Label(top, text="搜索:").grid(row=0, column=0, padx=(0, 6))
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", self._on_search)
+        self.search_entry = ttk.Entry(top, textvariable=self.search_var)
+        self.search_entry.grid(row=0, column=1, sticky="ew")
+        self.count_var = tk.StringVar(value="加载中...")
+        ttk.Label(top, textvariable=self.count_var).grid(row=0, column=2, padx=(8, 0))
+
+        list_frame = ttk.Frame(self, padding=(8, 0, 8, 8))
+        list_frame.pack(fill="both", expand=True)
+        list_frame.rowconfigure(0, weight=1)
+        list_frame.columnconfigure(0, weight=1)
+
+        self.tree = ttk.Treeview(
+            list_frame, columns=("package",), show="headings", selectmode="browse"
+        )
+        self.tree.heading("package", text="应用包名")
+        self.tree.column("package", width=460, stretch=True)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.tree.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.bind("<ButtonRelease-1>", self._on_click)
+
+        self.after(50, self._poll)
+        self._load()
+
+    def _load(self):
+        self.count_var.set("加载中...")
+        threading.Thread(target=self._load_worker, daemon=True).start()
+
+    def _load_worker(self):
+        rc, out = run_capture(
+            [self.adb, "-s", self.serial, "shell", "pm", "list", "packages"], timeout=30
+        )
+        if rc != 0:
+            msg = out.strip().splitlines()[-1] if out.strip() else f"退出码 {rc}"
+            self.queue.put(("error", "读取应用列表失败: " + msg))
+            return
+        packages = set()
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith("package:"):
+                name = line[len("package:"):].strip()
+                if name:
+                    packages.add(name)
+        self.queue.put(("packages", sorted(packages, key=str.lower)))
+
+    def _poll(self):
+        if not self.running:
+            return
+        try:
+            while True:
+                kind, payload = self.queue.get_nowait()
+                if kind == "packages":
+                    self.packages = payload
+                    self._apply_filter()
+                elif kind == "error":
+                    self.count_var.set(payload)
+        except queue.Empty:
+            pass
+        self.after(50, self._poll)
+
+    def _on_search(self, *args):
+        if self.packages:
+            self._apply_filter()
+
+    def _apply_filter(self):
+        keyword = self.search_var.get().strip().lower()
+        self.tree.delete(*self.tree.get_children())
+        shown = 0
+        for pkg in self.packages:
+            if keyword and keyword not in pkg.lower():
+                continue
+            self.tree.insert("", "end", iid=pkg, values=(pkg,))
+            shown += 1
+        if keyword:
+            self.count_var.set(f"匹配 {shown} / {len(self.packages)} 项")
+        else:
+            self.count_var.set(f"共 {len(self.packages)} 项")
+
+    def _on_click(self, event):
+        if self.tree.identify_region(event.x, event.y) != "cell":
+            return
+        pkg = self.tree.identify_row(event.y)
+        if not pkg:
+            return
+        if self._detail_win is not None and self._detail_win.winfo_exists():
+            self._detail_win.show_package(pkg)
+            self._detail_win.lift()
+            self._detail_win.focus_force()
+            return
+        self._detail_win = AppDetailWindow(self, self.adb, self.serial, pkg)
+
+    def _close(self):
+        self.running = False
+        if self._detail_win is not None and self._detail_win.winfo_exists():
+            self._detail_win._close()
+        if self.app._app_win is self:
+            self.app._app_win = None
+        self.destroy()
+
+
+class AppDetailWindow(tk.Toplevel):
+    """应用详情窗口：显示包信息与 APK 签名证书"""
+
+    def __init__(self, owner, adb, serial, pkg):
+        super().__init__(owner)
+        self.owner = owner
+        self.adb = adb
+        self.serial = serial
+        self.running = True
+        self._req_id = 0
+        self.queue = queue.Queue()
+
+        if owner.app.icon_path:
+            try:
+                self.iconbitmap(owner.app.icon_path)
+            except tk.TclError:
+                pass
+        self.geometry("760x640")
+        self.minsize(600, 420)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+        frame = ttk.Frame(self, padding=8)
+        frame.pack(fill="both", expand=True)
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        self.text = tk.Text(
+            frame,
+            wrap="word",
+            state="disabled",
+            font=("Microsoft YaHei UI", 10),
+            padx=8,
+            pady=8,
+            relief="flat",
+            borderwidth=1,
+        )
+        self.text.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.text.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.text.configure(yscrollcommand=scroll.set)
+
+        self.after(50, self._poll)
+        self.show_package(pkg)
+
+    def _set_text(self, text):
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", text)
+        self.text.configure(state="disabled")
+
+    def show_package(self, pkg):
+        self._req_id += 1
+        req_id = self._req_id
+        self.title(f"应用详情 - {pkg}")
+        self._set_text(f"正在读取应用详情及签名信息...\n\n{pkg}")
+        threading.Thread(
+            target=self._worker, args=(req_id, pkg), daemon=True
+        ).start()
+
+    def _worker(self, req_id, pkg):
+        base = [self.adb, "-s", self.serial]
+        rc, out = run_capture([*base, "shell", "dumpsys", "package", pkg], timeout=30)
+        if rc == 0:
+            info = parse_package_info(pkg, out)
+            dump_error = ""
+        else:
+            info = None
+            dump_error = "读取应用详情失败: " + (
+                out.strip().splitlines()[-1] if out.strip() else f"退出码 {rc}"
+            )
+        schemes, certs, sig_error = [], [], None
+        try:
+            schemes, certs = fetch_apk_signatures(self.adb, self.serial, pkg)
+        except Exception as e:
+            sig_error = str(e) or e.__class__.__name__
+        text = format_app_detail(pkg, info, dump_error, schemes, certs, sig_error)
+        self.queue.put(("detail", (req_id, text)))
+
+    def _poll(self):
+        if not self.running:
+            return
+        try:
+            while True:
+                kind, payload = self.queue.get_nowait()
+                if kind == "detail":
+                    req_id, text = payload
+                    if req_id == self._req_id:
+                        self._set_text(text)
+        except queue.Empty:
+            pass
+        self.after(50, self._poll)
+
+    def _close(self):
+        self.running = False
+        if self.owner._detail_win is self:
+            self.owner._detail_win = None
         self.destroy()
 
 

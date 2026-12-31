@@ -19,6 +19,11 @@ Selecting a device shows detailed information on the left:
 
 In Fastboot mode, or when a device is unauthorized/offline, only the corresponding state and a hint are shown.
 
+### Properties
+Below the device info there are two buttons, `查看属性` (Show properties) and `应用` (Apps):
+- `查看属性` opens a system properties dialog listing all `getprop` entries (key and value). The search box at the top filters by key, case-insensitively: typing `fingerprint` shows only properties whose key contains `fingerprint`, and the match count is displayed on the right.
+- `应用` opens an app list dialog showing the package names installed on the device, with a search box at the top for case-insensitive fuzzy matching by package name. Clicking an app opens a detail window with version, minSdk / targetSdk, system/third-party type, APK path, data directory, CPU ABI, install/update times, installer, signing schemes, and certificate details parsed from the APK itself (subject, issuer, serial, validity, public key, MD5 / SHA1 / SHA256 fingerprints). Clicking another app reuses the same detail window.
+
 ### ADB operations
 - `reboot`: reboot the device
 - `root`: restart adbd as root
@@ -28,6 +33,10 @@ In Fastboot mode, or when a device is unauthorized/offline, only the correspondi
 - `push`: select a local file and push it to `/sdcard/` on the device
 - `install`: select one APK and install it (`install -r`)
 - `install-multiple`: select multiple APKs and install them (`install-multiple -r`)
+- `进入深度睡眠模式` (Deep sleep): first simulates unplugging from power (`dumpsys battery unplug`), then turns the screen off (`KEYCODE_SLEEP`) and forces deep Doze (`cmd deviceidle force-idle deep`); press the device power button to wake
+- `设置屏幕常亮` (Keep screen on): runs `svc power stayon true` (stay awake while plugged in) and `settings put system screen_off_timeout 2147483647` (maximum screen timeout on battery)
+- `模拟断开充电电源` (Simulate unplug): runs `dumpsys battery unplug` so the device behaves as if running on battery (for deep sleep / power testing)
+- `恢复真实电池` (Restore battery): runs `dumpsys battery reset` to restore the real battery and charging state
 
 ### Fastboot operations
 Located below the ADB section. They run directly without selecting a device:

@@ -19,6 +19,11 @@
 
 Fastboot 模式或设备未授权 / 离线时只显示对应状态和提示。
 
+### 属性
+设备信息下方有 `查看属性` 和 `应用` 两个按钮：
+- `查看属性`：打开系统属性对话框，列出 `getprop` 的全部属性（key 与对应值）。顶部搜索框按 key 模糊搜索（不区分大小写），如输入 `fingerprint` 只显示 key 包含 `fingerprint` 的属性，右侧显示匹配数量。
+- `应用`：打开应用列表对话框，列出手机上安装的应用包名，顶部搜索框可按包名模糊搜索（不区分大小写）。单击某个应用会弹出详情窗口，显示版本、minSdk / targetSdk、系统/第三方、APK 路径、数据目录、CPU ABI、安装/更新时间、安装来源、签名方案，以及从 APK 实际解析出的签名证书信息（主题、颁发者、序列号、有效期、公钥、MD5 / SHA1 / SHA256 指纹）。再次单击其他应用会复用同一个详情窗口。
+
 ### ADB 操作区
 - `reboot`：重启设备
 - `root`：以 root 权限重启 adbd
@@ -28,6 +33,10 @@ Fastboot 模式或设备未授权 / 离线时只显示对应状态和提示。
 - `push`：选择本地文件推送到设备 `/sdcard/`
 - `install`：选择一个 APK 安装（`install -r`）
 - `install-multiple`：选择多个 APK 安装（`install-multiple -r`）
+- `进入深度睡眠模式`：先模拟断开充电电源（`dumpsys battery unplug`），再熄屏（`KEYCODE_SLEEP`）并强制执行深度 Doze（`cmd deviceidle force-idle deep`），按设备电源键可唤醒
+- `设置屏幕常亮`：执行 `svc power stayon true`（插电时保持唤醒）和 `settings put system screen_off_timeout 2147483647`（电池供电时屏幕超时设为最大）
+- `模拟断开充电电源`：执行 `dumpsys battery unplug`，让设备按电池供电状态运行（用于深度睡眠/功耗测试）
+- `恢复真实电池`：执行 `dumpsys battery reset`，还原真实的电池与充电状态
 
 ### Fastboot 操作区
 位于 ADB 区下方，无需选择设备，直接执行：
